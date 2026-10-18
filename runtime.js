@@ -1,4 +1,4 @@
-/* Parallel Tavern 0.7.7 — Tavern Helper global script.
+/* Parallel Tavern 0.7.8 — Tavern Helper global script.
  * No external dependencies, new API keys, custom generation or chat-file writes.
  * Each mounted same-origin document keeps its own native SillyTavern pipeline.
  */
@@ -45,7 +45,7 @@
         console.error('[Parallel Tavern startup]', error);
         let target = host;
         try { target ||= window.parent; } catch { target = window; }
-        const message = `并行对话 v0.7.7 启动失败：${String(error?.message || error).slice(0, 350)}`;
+        const message = `并行对话 v0.7.8 启动失败：${String(error?.message || error).slice(0, 350)}`;
         try {
             const d = target.document;
             d.getElementById('pt-startup-error')?.remove();
@@ -116,7 +116,7 @@
     function install(host) {
     const doc = host.document;
     let launcherVisible = host.__PT_EXTENSION_CONFIG__?.showLauncher !== false;
-    const VERSION = '0.7.7';
+    const VERSION = '0.7.8';
     const iosBrowser = /iPhone|iPad|iPod/.test(host.navigator.userAgent) || (host.navigator.platform === 'MacIntel' && host.navigator.maxTouchPoints > 1);
     let previousPageStage = null;
     let currentPageStage = null;
@@ -1302,7 +1302,9 @@
             const frames = [...String(error?.stack || '').matchAll(/((?:https?|tauri|asset):\/\/[^\s)]+?):(\d+):(\d+)/g)].slice(0, 5).map(m => ({ file: basename(m[1]), line: Number(m[2]), column: Number(m[3]) }));
             const inputFailure = message === 'Expected #send_textarea to exist';
             if (inputFailure) trace.inputAtError = inputState();
-            return { name: String(error?.name || 'Error').slice(0, 60), kind: inputFailure ? 'CHAT_INPUT_MISSING' : kind,
+            // 插件自己的写入保护抛出的错误单独标出，诊断里能分清是被拦下的保存还是宿主真的出错。
+            const guarded = /已阻止(副窗口|晚到的|重复)写入/.test(message);
+            return { name: String(error?.name || 'Error').slice(0, 60), kind: inputFailure ? 'CHAT_INPUT_MISSING' : guarded ? 'PT_WRITE_BLOCKED' : kind,
                 file: file ? basename(file) : null, line: Number(line) || null, column: Number(column) || null, frames };
         }
         report('子页面引导脚本已执行');
@@ -1682,7 +1684,9 @@
                         if (!sessions.has(id) || disposed) return;
                         if (s.existingHistory) {
                             const verified = ctx(w);
-                            if (w.__PT_BOOT_TRACE__?.chatProtection?.blockedWrites) throw new Error('加载期间出现了写入历史记录的尝试，已拦截并停止副窗口。请复制诊断。');
+                            // 加载期间其他扩展（如在 CHAT_CHANGED 里存元数据）的写入已被拦下，没写进文件；
+                            // 只要目标聊天完整载入就继续，内存里的改动会随下一次正常保存写入。
+                            s.blockedBootWrites = w.__PT_BOOT_TRACE__?.chatProtection?.blockedWrites || 0;
                             if (!Array.isArray(verified.chat) || verified.chat.length === 0 || (s.expectedMessages > 2 && verified.chat.length < 2)) {
                                 throw new Error('已有聊天未完整载入，已保持写入保护，未允许空白对话覆盖历史。请复制诊断。');
                             }
@@ -1755,7 +1759,7 @@
             startupTiming: { ...startupTiming },
             iosFixedLayer: iosBrowser, previousPageStage,
             launcherVisible, enabled, appReady, activeSession: activeId, lastAction,
-            sessions: [...sessions.values()].map(s => ({ id: s.id, ready: s.ready, busy: isBusy(s), generating: isGenerating(s), saving: isSaving(s), generationEventActive: !!s.busy, nativeGenerating: s.win?.__PT_CORE__?.is_send_press === true, status: s.status, error: s.error || null, hasCore: !!s.win?.__PT_CORE__, needsConfirmation: !!s.needsConfirmation, attached: !!s.attached, appInitializedReceived: !!s.appInitializedReceived, appReadyReceived: !!s.appReadyReceived, phase: s.phase || null, lastErrorPhase: s.lastErrorPhase || null, sourceInput: s.sourceInput || null, issues: s.issues || [], child: childState(s) })),
+            sessions: [...sessions.values()].map(s => ({ id: s.id, ready: s.ready, busy: isBusy(s), generating: isGenerating(s), saving: isSaving(s), generationEventActive: !!s.busy, nativeGenerating: s.win?.__PT_CORE__?.is_send_press === true, status: s.status, error: s.error || null, hasCore: !!s.win?.__PT_CORE__, needsConfirmation: !!s.needsConfirmation, attached: !!s.attached, appInitializedReceived: !!s.appInitializedReceived, appReadyReceived: !!s.appReadyReceived, phase: s.phase || null, lastErrorPhase: s.lastErrorPhase || null, blockedBootWrites: s.blockedBootWrites || 0,sourceInput: s.sourceInput || null, issues: s.issues || [], child: childState(s) })),
             // Deliberately exclude prompts, messages, names, URLs and credentials.
             userAgent: host.navigator.userAgent,
         };
