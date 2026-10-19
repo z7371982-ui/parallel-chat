@@ -9,7 +9,7 @@ const KEY = 'parallel_tavern';
 const CONTROLLER = '__PARALLEL_TAVERN_V2__';
 const nativeProxyModules = new WeakMap();
 const profileInstances = new WeakMap();
-const VERSION = '0.7.8';
+const VERSION = '0.7.10';
 
 function chooseRuntimeMode(settings) {
     if (['multi-window', 'low-memory'].includes(settings.runtimeMode)) return settings.runtimeMode;
@@ -78,7 +78,8 @@ if (window.__PT_CHILD_ID__ || window === window.top) {
 async function initialize() {
     if (document.getElementById('pt-extension-settings')) return;
     const child = !!window.__PT_CHILD_ID__;
-    const owner = child ? window.parent : window;
+    // 副窗口的 window.parent 已被隔离为自身，主页面引用由引导脚本另存。
+    const owner = child ? (window.__PT_HOST__ || window.parent) : window;
     const bridge = child ? owner.__PT_SETTINGS_BRIDGE__ : null;
     if (child && !bridge) throw new Error('主页面设置接口尚未就绪，请刷新后重试。');
     const settings = child ? bridge.settings : (extension_settings[KEY] ||= {});
@@ -142,8 +143,10 @@ async function initialize() {
                 <div id="pt-extension-mode-hint" role="status" style="display:none;margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(230,170,60,.2);font-weight:bold">⚠ 已选择新模式，点击下方「安全刷新应用模式」后生效</div>
                 <small>选择后下次刷新生效。低内存适合苹果及内存有限设备；多窗口保留独立页面。切换选择不会中断当前任务。</small>
                 <div class="pt-extension-actions"><button type="button" class="menu_button" id="pt-extension-reload">安全刷新应用模式</button></div>
+                <small id="pt-extension-reload-status" role="status" aria-live="polite" style="display:block;font-weight:bold"></small>
                 </div>
                 ${runningMode === 'low-memory' ? '<label class="checkbox_label" for="pt-extension-enabled"><input id="pt-extension-enabled" type="checkbox"><span>开启角色并行</span></label><label class="checkbox_label" for="pt-extension-background-write"><input id="pt-extension-background-write" type="checkbox"><span>后台回复直接存入聊天</span></label><label class="checkbox_label" for="pt-extension-background-progress"><input id="pt-extension-background-progress" type="checkbox"><span>生成途中定时保存进度</span></label><small>进度保存默认关闭；长聊天会增加写入开销。宿主不支持后台写入时，切回会话再处理回复。</small>' : ''}
+                ${runningMode === 'multi-window' ? '<label class="checkbox_label" for="pt-extension-isolate-parent"><input id="pt-extension-isolate-parent" type="checkbox"><span>副窗口独立运行其他扩展</span></label><small>默认开启。让数据库等扩展在每个副窗口各自运行，不再挂到主页面上互相抢占。如果某个扩展在副窗口里反而失效，可关闭此项，之后新打开的副窗口生效。</small>' : ''}
                 <label class="checkbox_label" for="pt-extension-show-launcher">
                     <input id="pt-extension-show-launcher" type="checkbox">
                     <span>显示悬浮窗</span>
@@ -212,7 +215,6 @@ async function initialize() {
     const profileButtons = ['#pt-extension-adopt-profile', '#pt-extension-clear-profile', '#pt-extension-default-profile'].map(id => root.querySelector(id));
     const mode = root.querySelector('#pt-extension-mode');
     mode.value = settings.runtimeMode;
-    mode.disabled = child;
     mode.addEventListener('change', () => {
         settings.runtimeMode = mode.value;
         persist();
@@ -220,16 +222,31 @@ async function initialize() {
         status.textContent = '模式选择已保存。当前模式继续运行，空闲且无草稿时可刷新生效。';
     });
     const reload = root.querySelector('#pt-extension-reload');
-    reload.disabled = child;
+    // 结果显示在按钮正下方；原先写在面板最底部，点了像没反应。
+    const reloadStatus = root.querySelector('#pt-extension-reload-status');
+    let reloading = false;
     reload.addEventListener('click', async () => {
+        if (reloading) return;
+        reloading = true; reload.disabled = true;
+        const report = text => { reloadStatus.textContent = text; };
+        try {
+            // 副窗口里的按钮交给主页面执行：保存要用主页面的设置，刷新的也是整个页面。
+            const run = child ? bridge.safeReload : safeReload;
+            if (typeof run !== 'function') report('主页面尚未就绪，请切回主窗口后再试。');
+            else await run(report);
+        } catch (error) {
+            report(`刷新失败：${String(error?.message || error).slice(0, 80)}`);
+        } finally { reloading = false; reload.disabled = false; }
+    });
+    // 只在主页面执行（副窗口经设置接口调用）。
+    async function safeReload(report) {
         const controller = owner[CONTROLLER];
         if (!controller?.canReload?.()) {
-            status.textContent = '请等待生成、保存和后台回复处理结束，并先发送或另存所有窗口的输入草稿，再刷新。';
+            report('暂时不能刷新：请等待生成、保存和后台回复处理结束，并先发送或清空所有窗口（包括副窗口）输入框里的文字，再点一次。');
             return;
         }
         persist();
-        reload.disabled = true;
-        status.textContent = '正在保存设置…';
+        report('正在保存设置…服务器较慢时可能要十几秒。');
         // 离开页面前必须确认模式已写入服务器。不只等宿主的保存事件（部分宿主不发或发得晚），
         // 保存后再从服务器读回设置核对；读回一致才刷新。
         try {
@@ -243,12 +260,14 @@ async function initialize() {
                 saved = stored === null || stored === expected;
             }
             if (!saved) throw new Error('服务器上的设置与所选模式不一致');
-            if (!controller.canReload()) { status.textContent = '当前有新任务或草稿，请处理后再刷新。'; return; }
+            if (!controller.canReload()) { report('保存期间有新任务或草稿，请处理后再点一次。'); return; }
+            report('设置已保存，正在刷新…');
             owner.location.reload();
         } catch (error) {
-            status.textContent = `设置保存失败：${String(error?.message || error).slice(0, 80)}。所选模式已记下，可稍后再点一次，或等几秒后手动刷新页面。`;
-        } finally { reload.disabled = child; }
-    });
+            report(`设置保存失败：${String(error?.message || error).slice(0, 80)}。所选模式已记下，可稍后再点一次，或等几秒后手动刷新页面。`);
+        }
+    }
+    if (!child) window.__PT_SETTINGS_BRIDGE__.safeReload = safeReload;
     // 立即保存一次：宿主保存事件、保存函数返回，任一先到即可；最长等 20 秒。
     function saveNow() {
         const context = owner.SillyTavern.getContext();
@@ -286,6 +305,14 @@ async function initialize() {
         if (!input) continue;
         input.checked = typeof settings[key] === 'boolean' ? settings[key] : fallback;
         input.addEventListener('change', () => { settings[key] = input.checked; persist(); });
+    }
+    const isolateBox = root.querySelector('#pt-extension-isolate-parent');
+    if (isolateBox) {
+        isolateBox.checked = settings.isolateChildParent !== false;
+        isolateBox.addEventListener('change', () => {
+            settings.isolateChildParent = isolateBox.checked; persist();
+            status.textContent = '已保存。之后新打开的副窗口生效，已打开的请关闭后重开。';
+        });
     }
     checkbox.checked = settings.showLauncher;
     const avatarSwitch = root.querySelector('#pt-extension-avatar-switch');
@@ -426,6 +453,7 @@ async function initialize() {
         remember.checked = settings.rememberCharacterSettings !== false;
         mode.value = settings.runtimeMode;
         if (enabledBox) enabledBox.checked = settings.parallelEnabled === true;
+        if (isolateBox) isolateBox.checked = settings.isolateChildParent !== false;
         try { night.checked = owner.localStorage.getItem('parallel-tavern.night-mode') === 'on'; } catch {}
         syncAlert(); syncProfileButtons(); refreshProfile(); renderProfiles();
     };

@@ -1,4 +1,4 @@
-/* Parallel Tavern 0.7.8 — Tavern Helper global script.
+/* Parallel Tavern 0.7.10 — Tavern Helper global script.
  * No external dependencies, new API keys, custom generation or chat-file writes.
  * Each mounted same-origin document keeps its own native SillyTavern pipeline.
  */
@@ -45,7 +45,7 @@
         console.error('[Parallel Tavern startup]', error);
         let target = host;
         try { target ||= window.parent; } catch { target = window; }
-        const message = `并行对话 v0.7.8 启动失败：${String(error?.message || error).slice(0, 350)}`;
+        const message = `并行对话 v0.7.10 启动失败：${String(error?.message || error).slice(0, 350)}`;
         try {
             const d = target.document;
             d.getElementById('pt-startup-error')?.remove();
@@ -116,7 +116,7 @@
     function install(host) {
     const doc = host.document;
     let launcherVisible = host.__PT_EXTENSION_CONFIG__?.showLauncher !== false;
-    const VERSION = '0.7.8';
+    const VERSION = '0.7.10';
     const iosBrowser = /iPhone|iPad|iPod/.test(host.navigator.userAgent) || (host.navigator.platform === 'MacIntel' && host.navigator.maxTouchPoints > 1);
     let previousPageStage = null;
     let currentPageStage = null;
@@ -1207,10 +1207,19 @@
 
     // This prelude executes BEFORE native scripts in each child document. It uses the
     // existing TT bridge, retains native stream parsing, and isolates settings.
-    function childPrelude(id, avatar, baseURL, protectExisting) {
+    function childPrelude(id, avatar, baseURL, protectExisting, isolateParent) {
         const parentHost = window.parent;
         window.__PT_CHILD_ID__ = id;
+        // 本插件自己用这份引用找主页面；下面隔离后 window.parent 不再指向主页面。
+        Object.defineProperty(window, '__PT_HOST__', { value: parentHost });
+        // 让副窗口在其他扩展和酒馆助手脚本眼里就是顶层页面：它们沿 parent 往上找“最外层窗口”时
+        // 停在本副窗口，不再越过它挂到主页面上（例如幻想·数据库：多个副窗口抢同一个菜单和界面，只剩一套可用）。
+        // window.top 浏览器不允许改，仍指向主页面。
+        if (isolateParent) {
+            try { Object.defineProperty(window, 'parent', { value: window, writable: true, configurable: true }); } catch {}
+        }
         const trace = window.__PT_BOOT_TRACE__ = { requests: [], resourceErrors: {} };
+        trace.parentIsolated = window.parent === window;
         trace.chatProtection = { existingHistory: !!protectExisting, blockedWrites: 0, verified: false, pendingWrites: 0, writeFailed: false };
         const failedWrites = new Set();
         const writeVersions = new Map();
@@ -1525,7 +1534,7 @@
             parsed.querySelectorAll('base').forEach(n => n.remove());
             const base = parsed.createElement('base'); base.href = host.location.href;
             const bootstrap = parsed.createElement('script');
-            bootstrap.textContent = `(${childPrelude.toString()})(${JSON.stringify(id)},${JSON.stringify(avatar)},${JSON.stringify(host.location.href)},${s.existingHistory});`.replace(/<\/script/gi, '<\\/script');
+            bootstrap.textContent = `(${childPrelude.toString()})(${JSON.stringify(id)},${JSON.stringify(avatar)},${JSON.stringify(host.location.href)},${s.existingHistory},${host.__PT_EXTENSION_CONFIG__?.isolateChildParent !== false});`.replace(/<\/script/gi, '<\\/script');
             parsed.head.prepend(bootstrap); parsed.head.prepend(base);
             const frame = element('iframe', 'pt-frame pt-hidden'); frame.title = `并行角色：${character.name}`;
             frame.name = `pt-${id}`; frame.id = `pt-frame-${id}`;
@@ -1738,7 +1747,7 @@
                 hostABI: !!w.__TAURITAVERN__, sillyTavern: !!w.SillyTavern?.getContext,
                 scriptCount: w.document.scripts.length, originMatches: w.location.origin === host.location.origin,
                 input: w.__PT_INPUT_STATE__?.() || null,
-                boot: w.__PT_BOOT_TRACE__ ? { resourceErrors: w.__PT_BOOT_TRACE__.resourceErrors,
+                boot: w.__PT_BOOT_TRACE__ ? { parentIsolated: w.__PT_BOOT_TRACE__.parentIsolated ?? null, resourceErrors: w.__PT_BOOT_TRACE__.resourceErrors,
                     bridgeBytes: w.__PT_BOOT_TRACE__.bridgeBytes || null,
                     chatProtection: w.__PT_BOOT_TRACE__.chatProtection || null,
                     inputCompat: w.__PT_BOOT_TRACE__.inputCompat || null,
