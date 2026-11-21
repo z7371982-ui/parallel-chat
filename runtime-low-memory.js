@@ -245,7 +245,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     const isSwiping = () => doc.body.dataset.swiping === 'true';
     // Some hosts release the send button before streamed-message hooks and the
     // final save finish. The processor is cleared only after those steps return.
-    const nativeStream = () => { try { return ctx().streamingProcessor || null; } catch { return null; } };
+    // 流式中途出错时酒馆把处理器标为 isStopped，之后不再清空（直到下一次生成）：不能当作仍在收尾。
+    const nativeStream = () => { try { const p = ctx().streamingProcessor; return p && !(p.isStopped && pressFlag() !== true) ? p : null; } catch { return null; } };
     const foregroundJob = () => [...jobs.values()].find(job => job.attached) || null;
     function ensureSession(info) {
         let session = sessions.get(info.key);

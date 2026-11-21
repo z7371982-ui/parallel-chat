@@ -1100,6 +1100,7 @@
             if (wasBusy && enabled) completionAlert(session);
             queueRender();
             if (wasBusy && enabled && activeId !== session.id) notify(`卡${[...sessions.keys()].indexOf(session.id) + 1}「${session.title}」的回复已完成，可以切回查看。`);
+            saveAfterStreamError(session);
         }, session);
         // 宿主的 date_last_chat 不一定及时更新：收发消息时记下本机时间供“最近”排序。
         const touchRecent = () => { identity(session); const avatar = session.avatar || session.targetAvatar; if (avatar) recentChatTimes.set(avatar, Date.now()); };
@@ -1149,6 +1150,16 @@
         core.textContent = `import * as core from ${JSON.stringify(new URL('script.js', host.location.href).href)}; window.__PT_CORE__ = core;`;
         w.document.head.append(core);
         session.cleanups.push(() => core.remove());
+    }
+    // 流式中途出错时酒馆不保存，半截回复会一直标着“待保存”。收尾后按原生方式补存一次。
+    function saveAfterStreamError(session) {
+        host.setTimeout(() => {
+            if (disposed || sessions.get(session.id) !== session) return;
+            const core = session.win?.__PT_CORE__;
+            if (!core?.streamingProcessor?.isStopped || core.is_send_press || core.isChatSaving || !saveProtection(session)?.writeFailed) return;
+            if (typeof core.saveChatConditional !== 'function') return;
+            void Promise.resolve(core.saveChatConditional()).catch(() => {}).finally(queueRender);
+        }, 500);
     }
     async function stopSession(session) {
         if (disposed || sessions.get(session.id) !== session) return;
@@ -1381,6 +1392,11 @@
             } else window.__TAURI__ = api;
         }
         if (parentHost.__TAURI_INTERNALS__) window.__TAURI_INTERNALS__ = parentHost.__TAURI_INTERNALS__;
+        // 新版 TT 的宿主身份只注入顶层页面（window === window.top），副窗口拿不到会在启动时报错卡住。
+        // 沿用主页面那份只读对象。
+        if (parentHost.__TAURITAVERN_HOST__ && !window.__TAURITAVERN_HOST__) {
+            try { Object.defineProperty(window, '__TAURITAVERN_HOST__', { value: parentHost.__TAURITAVERN_HOST__ }); } catch {}
+        }
         const originalFetch = window.fetch.bind(window);
         const isTT = !!parentHost.__TAURITAVERN__ || !!parentHost.__TAURI_RUNNING__;
         let localRevision = null;
