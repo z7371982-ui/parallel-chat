@@ -1,4 +1,4 @@
-/* Parallel Tavern 0.7.10 — Tavern Helper global script.
+/* Parallel Tavern 0.7.11 — Tavern Helper global script.
  * No external dependencies, new API keys, custom generation or chat-file writes.
  * Each mounted same-origin document keeps its own native SillyTavern pipeline.
  */
@@ -45,7 +45,7 @@
         console.error('[Parallel Tavern startup]', error);
         let target = host;
         try { target ||= window.parent; } catch { target = window; }
-        const message = `并行对话 v0.7.10 启动失败：${String(error?.message || error).slice(0, 350)}`;
+        const message = `并行对话 v0.7.11 启动失败：${String(error?.message || error).slice(0, 350)}`;
         try {
             const d = target.document;
             d.getElementById('pt-startup-error')?.remove();
@@ -116,7 +116,7 @@
     function install(host) {
     const doc = host.document;
     let launcherVisible = host.__PT_EXTENSION_CONFIG__?.showLauncher !== false;
-    const VERSION = '0.7.10';
+    const VERSION = '0.7.11';
     const iosBrowser = /iPhone|iPad|iPod/.test(host.navigator.userAgent) || (host.navigator.platform === 'MacIntel' && host.navigator.maxTouchPoints > 1);
     let previousPageStage = null;
     let currentPageStage = null;
@@ -631,6 +631,17 @@
             session.chatId = c.chatId || c.getCurrentChatId?.() || null;
         } catch { /* document may still be loading */ }
     }
+    // 同一角色同一份聊天开在另一个会话里（含主页面）时返回那个会话。
+    function chatConflict(session) {
+        const avatar = session.avatar || session.targetAvatar, chat = session.chatId || session.targetChat;
+        if (!avatar || !chat) return null;
+        return [...sessions.values()].find(other => {
+            if (other === session || other.released) return false;
+            identity(other);
+            return (other.avatar || other.targetAvatar) === avatar && (other.chatId || other.targetChat) === chat;
+        }) || null;
+    }
+    const sessionName = session => session.id === 'main' ? '主页面' : `卡${[...sessions.keys()].indexOf(session.id) + 1}「${session.title}」`;
     function isGenerating(session) {
         try { return !!(session.busy || session.win.__PT_CORE__?.is_send_press === true); }
         catch { return !!session.busy; }
@@ -884,6 +895,7 @@
             const more = iconButton('会话操作', 'more', () => { controlsId = controlsId === session.id ? null : session.id; render(); });
             more.setAttribute('aria-expanded', String(controlsId === session.id)); sessionRow.append(more); card.append(sessionRow);
             if (session.error) card.append(element('p', 'pt-error', session.error));
+            else if (session.blockedWrite && saveProtection(session)?.writeFailed) card.append(element('p', 'pt-error', session.blockedWrite));
             if (controlsId === session.id) {
                 const controls = element('div', 'pt-actions');
                 if (isGenerating(session)) controls.append(button('停止生成', () => stopSession(session)));
@@ -1117,7 +1129,11 @@
                 w.__PT_MARK_CHAT_DIRTY__?.(); queueRender();
             }
         }, session);
-        on(c.eventSource, events.CHAT_CHANGED, () => { identity(session); queueRender(); }, session);
+        on(c.eventSource, events.CHAT_CHANGED, () => {
+            identity(session); queueRender();
+            const other = session.ready && enabled ? chatConflict(session) : null;
+            if (other) notify(`${sessionName(session)}打开的聊天已在${sessionName(other)}中打开。两边同时写会冲突，副窗口的保存会被拦下。请切到别的聊天或关闭其中一个窗口。`);
+        }, session);
         const capture = e => {
             if (!enabled || !session.ready) return;
             const history = e.target?.closest?.('.select_chat_block[file_name]');
@@ -1244,6 +1260,11 @@
             failedWrites.add(key); trace.chatProtection.writeFailed = true;
         };
         window.__PT_CHAT_WRITE_READY__ = !protectExisting;
+        // 就绪后被拦下的保存要让用户看到原因：酒馆只会弹「聊天无法保存，请刷新」，刷新反而丢掉内存里的回复。
+        const blockedWrite = message => {
+            try { parentHost.__PARALLEL_TAVERN_V2__?.blockedWrite?.(window, id, message); } catch {}
+            return new Error(message);
+        };
         const guardChatWrite = () => {
             if (!parentHost.__PARALLEL_TAVERN_V2__?.ownsChild?.(window, id)) {
                 trace.chatProtection.blockedWrites++;
@@ -1256,7 +1277,7 @@
                 if (chat && ownerAvatar && !parentHost.__PARALLEL_TAVERN_V2__?.ownsChat?.(window, id, ownerAvatar, chat)) {
                     failedWrites.add(currentChatKey()); trace.chatProtection.writeFailed = true;
                     trace.chatProtection.blockedWrites++;
-                    throw new Error('这份聊天已在另一个窗口打开，已阻止重复写入。请保留回复，关闭冲突窗口后重试保存。');
+                    throw blockedWrite('这份聊天已在另一个窗口打开，已阻止重复写入。请保留回复，关闭冲突窗口后重试保存。');
                 }
             }
             if (window.__PT_CHAT_WRITE_READY__) return;
@@ -1418,7 +1439,7 @@
                 if (payload?.file_name && !parentHost.__PARALLEL_TAVERN_V2__?.ownsChat?.(window, id, payload.avatar_url, payload.file_name)) {
                     trace.chatProtection.blockedWrites++;
                     failedWrites.add(writeKey); trace.chatProtection.writeFailed = true;
-                    throw new Error('同一角色的这份聊天已在另一个窗口打开，已阻止重复写入。请保留此窗口的回复，关闭冲突窗口后重试保存。');
+                    throw blockedWrite('同一角色的这份聊天已在另一个窗口打开，已阻止重复写入。请保留此窗口的回复，关闭冲突窗口后重试保存。');
                 }
             }
             if (url.origin === new URL(baseURL).origin && url.pathname.endsWith('/csrf-token')) {
@@ -1842,6 +1863,16 @@
             });
         }, attachChild, reportChild, diagnostics, dispose,
         mode: 'multi-window',
+        blockedWrite: (w, id, message) => {
+            const s = sessions.get(id);
+            if (disposed || !s || s.released || s.win !== w || !s.ready) return;
+            identity(s);
+            const other = chatConflict(s);
+            s.blockedWrite = `保存被拦下：${other ? `这份聊天同时在${sessionName(other)}中打开` : String(message).slice(0, 120)}。不要刷新页面，回复仍在此窗口里；${other ? `请让${sessionName(other)}切到别的聊天或关闭它，` : ''}然后在会话操作中点「重试原生保存」。`;
+            queueRender();
+            // 一次回复会连续触发几次保存，提示只弹一次。
+            if (Date.now() - (s.blockedWriteNotified || 0) > 15000) { s.blockedWriteNotified = Date.now(); notify(`${sessionName(s)}：${s.blockedWrite}`); }
+        },
         ownsChild: (w, id) => !disposed && !sessions.get(id)?.released && sessions.get(id)?.win === w && sessions.get(id)?.frame?.contentWindow === w,
         ownsChat: (w, id, avatar, chat) => {
             const session = sessions.get(id);
