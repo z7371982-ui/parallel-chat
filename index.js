@@ -9,12 +9,24 @@ const KEY = 'parallel_tavern';
 const CONTROLLER = '__PARALLEL_TAVERN_V2__';
 const nativeProxyModules = new WeakMap();
 const profileInstances = new WeakMap();
-const VERSION = '0.7.11';
+const VERSION = '0.7.13';
 
 function chooseRuntimeMode(settings) {
     if (['multi-window', 'low-memory'].includes(settings.runtimeMode)) return settings.runtimeMode;
     if (['parallelEnabled', 'backgroundWrite', 'backgroundProgress'].some(key => Object.hasOwn(settings, key))) return 'low-memory';
     return Object.keys(settings).length ? 'multi-window' : 'low-memory';
+}
+
+// 柏宝书把正在执行的总结、记忆和注入槽保存在本页。每个聊天需要自己的页面。
+// 只改变本次启动选择，不覆盖用户原来的运行模式，也不丢弃低内存版的待恢复回复。
+function bookPlan(win, settings, preferred) {
+    const detected = typeof win.bbs_generateInterceptor === 'function' || !!win.STBaiBaiBook;
+    let recovering = false;
+    if (detected && preferred === 'low-memory' && settings.bookIsolation !== false) {
+        try { recovering = !!JSON.parse(win.localStorage.getItem('parallel-tavern.jobs.v1') || '[]')?.length; }
+        catch { recovering = true; }
+    }
+    return { detected, recovering, isolated: detected && settings.bookIsolation !== false && !recovering };
 }
 
 function getNativeProxySettings(win) {
@@ -78,6 +90,17 @@ if (window.__PT_CHILD_ID__ || window === window.top) {
 async function initialize() {
     if (document.getElementById('pt-extension-settings')) return;
     const child = !!window.__PT_CHILD_ID__;
+    // 酒馆并发加载扩展，排序靠后也可能先执行。等宿主完成加载再判断柏宝书是否在场。
+    // initialize 由入口异步调用，不阻塞 APP_READY；子页面直接使用主页面已确定的方案。
+    if (!child && !window.bbs_generateInterceptor && core.eventSource?.on && core.event_types?.APP_READY) {
+        await new Promise(resolve => {
+            const ready = () => {
+                core.eventSource.removeListener?.(core.event_types.APP_READY, ready);
+                resolve();
+            };
+            core.eventSource.on(core.event_types.APP_READY, ready);
+        });
+    }
     // 副窗口的 window.parent 已被隔离为自身，主页面引用由引导脚本另存。
     const owner = child ? (window.__PT_HOST__ || window.parent) : window;
     const bridge = child ? owner.__PT_SETTINGS_BRIDGE__ : null;
@@ -85,8 +108,10 @@ async function initialize() {
     const settings = child ? bridge.settings : (extension_settings[KEY] ||= {});
     // 酒馆助手旧脚本仍在运行时不迁移数据，等停用旧脚本、刷新后再处理。
     const legacy = !child && !!window[CONTROLLER] && typeof window[CONTROLLER].setLauncherVisible !== 'function';
-    const runningMode = child ? 'multi-window' : chooseRuntimeMode(settings);
-    if (!child) settings.runtimeMode = runningMode;
+    const preferred = chooseRuntimeMode(settings);
+    if (!child) settings.runtimeMode = preferred;
+    const plan = child ? bridge.plan : bookPlan(window, settings, preferred);
+    const runningMode = child || plan.isolated ? 'multi-window' : preferred;
     const persist = child ? bridge.persist : () => {
         saveSettingsDebounced();
         owner.dispatchEvent(new owner.Event('pt-extension-settings'));
@@ -106,7 +131,7 @@ async function initialize() {
         settings.profileSchema = 2; saveSettingsDebounced();
     }
     if (!child) {
-    window.__PT_SETTINGS_BRIDGE__ = { settings, persist, getProfile: win => profileInstances.get(win) || null };
+    window.__PT_SETTINGS_BRIDGE__ = { settings, plan, persist, getProfile: win => profileInstances.get(win) || null };
     window.__PT_EXTENSION_CONFIG__ = settings;
     window.__PT_INSTALL_SCROLL_QR_COMPAT__ = installScrollQrCompatibility;
     window.__PT_INSTALL_CHARACTER_PROFILES__ = (win, options) => {
@@ -138,7 +163,9 @@ async function initialize() {
             <div class="inline-drawer-content">
                 <div id="pt-extension-mode-box" style="border:2px solid var(--SmartThemeQuoteColor,#d2b5c5);border-radius:8px;padding:8px 10px;margin:6px 0;background:rgba(210,181,197,.12)">
                 <label for="pt-extension-mode" style="font-weight:bold;font-size:1.05em">⚙ 运行模式切换</label>
-                <div style="margin:4px 0">当前运行：<b>${runningMode === 'low-memory' ? '低内存 · 单页面' : '多窗口 · 独立页面'}</b></div>
+                <div style="margin:4px 0">当前运行：<b>${plan.isolated ? '柏宝书逐聊天隔离 · 独立页面' : runningMode === 'low-memory' ? '低内存 · 单页面' : '多窗口 · 独立页面'}</b></div>
+                ${plan.detected ? '<label class="checkbox_label"><input type="checkbox" id="pt-book-isolation">柏宝书逐聊天隔离</label><small>开启并行后每份聊天各跑一套柏宝书，可同时总结。占用更多内存，优先于下方常规模式。取消勾选并刷新可恢复常规模式。</small>' : ''}
+                ${plan.recovering ? '<p role="status">本次先恢复低内存版待处理的回复。处理完后刷新，才会启用柏宝书隔离。</p>' : ''}
                 <select id="pt-extension-mode" class="text_pole"><option value="low-memory">低内存 · 单页面</option><option value="multi-window">多窗口 · 独立页面</option></select>
                 <div id="pt-extension-mode-hint" role="status" style="display:none;margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(230,170,60,.2);font-weight:bold">⚠ 已选择新模式，点击下方「安全刷新应用模式」后生效</div>
                 <small>选择后下次刷新生效。低内存适合苹果及内存有限设备；多窗口保留独立页面。切换选择不会中断当前任务。</small>
@@ -214,11 +241,19 @@ async function initialize() {
     profileAction('#pt-extension-default-profile', p => { p.saveDefault(); return '已把当前设置存为默认配置。'; });
     const profileButtons = ['#pt-extension-adopt-profile', '#pt-extension-clear-profile', '#pt-extension-default-profile'].map(id => root.querySelector(id));
     const mode = root.querySelector('#pt-extension-mode');
+    const bookBox = root.querySelector('#pt-book-isolation');
+    if (bookBox) {
+        bookBox.checked = settings.bookIsolation !== false;
+        mode.disabled = bookBox.checked;
+        bookBox.addEventListener('change', () => {
+            settings.bookIsolation = bookBox.checked;
+            persist();
+        });
+    }
     mode.value = settings.runtimeMode;
     mode.addEventListener('change', () => {
         settings.runtimeMode = mode.value;
         persist();
-        root.querySelector('#pt-extension-mode-hint').style.display = mode.value === runningMode ? 'none' : '';
         status.textContent = '模式选择已保存。当前模式继续运行，空闲且无草稿时可刷新生效。';
     });
     const reload = root.querySelector('#pt-extension-reload');
@@ -252,12 +287,13 @@ async function initialize() {
         try {
             if (typeof core.saveSettings !== 'function') throw new Error('宿主不支持立即保存设置');
             const expected = settings.runtimeMode;
+            const expectedBook = settings.bookIsolation !== false;
             let saved = false;
             for (let attempt = 0; attempt < 2 && !saved; attempt++) {
                 await saveNow();
                 // 宿主不支持读回或格式不同时，以保存成功为准，不因核对本身失败而卡住。
                 const stored = await readBackMode().catch(() => null);
-                saved = stored === null || stored === expected;
+                saved = stored === null || (stored.runtimeMode === expected && (stored.bookIsolation !== false) === expectedBook);
             }
             if (!saved) throw new Error('服务器上的设置与所选模式不一致');
             if (!controller.canReload()) { report('保存期间有新任务或草稿，请处理后再点一次。'); return; }
@@ -290,7 +326,7 @@ async function initialize() {
         if (!response.ok) throw new Error(`读取设置失败（HTTP ${response.status}）`);
         const payload = await response.json();
         const stored = typeof payload?.settings === 'string' ? JSON.parse(payload.settings) : payload?.settings;
-        return stored?.extension_settings?.[KEY]?.runtimeMode ?? null;
+        return stored?.extension_settings?.[KEY] ?? null;
     }
     const enabledBox = root.querySelector('#pt-extension-enabled');
     if (enabledBox) {
@@ -308,7 +344,8 @@ async function initialize() {
     }
     const isolateBox = root.querySelector('#pt-extension-isolate-parent');
     if (isolateBox) {
-        isolateBox.checked = settings.isolateChildParent !== false;
+        isolateBox.checked = plan.isolated || settings.isolateChildParent !== false;
+        isolateBox.disabled = plan.isolated;
         isolateBox.addEventListener('change', () => {
             settings.isolateChildParent = isolateBox.checked; persist();
             status.textContent = '已保存。之后新打开的副窗口生效，已打开的请关闭后重开。';
@@ -453,7 +490,13 @@ async function initialize() {
         remember.checked = settings.rememberCharacterSettings !== false;
         mode.value = settings.runtimeMode;
         if (enabledBox) enabledBox.checked = settings.parallelEnabled === true;
-        if (isolateBox) isolateBox.checked = settings.isolateChildParent !== false;
+        if (isolateBox) isolateBox.checked = plan.isolated || settings.isolateChildParent !== false;
+        if (bookBox) {
+            bookBox.checked = settings.bookIsolation !== false;
+            mode.disabled = bookBox.checked;
+        }
+        const changed = bookBox?.checked ? !plan.isolated : plan.isolated || mode.value !== runningMode;
+        root.querySelector('#pt-extension-mode-hint').style.display = changed ? '' : 'none';
         try { night.checked = owner.localStorage.getItem('parallel-tavern.night-mode') === 'on'; } catch {}
         syncAlert(); syncProfileButtons(); refreshProfile(); renderProfiles();
     };

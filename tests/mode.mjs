@@ -1,0 +1,17 @@
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const text=readFileSync(new URL('../index.js',import.meta.url),'utf8');
+const {chooseRuntimeMode,bookPlan}=Function(text.slice(text.indexOf('function chooseRuntimeMode'),text.indexOf('function getNativeProxySettings'))+';return {chooseRuntimeMode,bookPlan}')();
+const win={bbs_generateInterceptor(){},localStorage:{getItem:()=>null}};
+const prefs={runtimeMode:'low-memory',parallelEnabled:true};
+const plan=(w,p)=>bookPlan(w,p,chooseRuntimeMode(p));
+assert.equal(plan(win,prefs).isolated,true);
+assert.equal(prefs.runtimeMode,'low-memory');
+assert.equal(plan({},prefs).isolated,false);
+assert.equal(plan(win,{...prefs,bookIsolation:false}).isolated,false);
+assert.equal(plan(win,{runtimeMode:'multi-window'}).isolated,true);
+win.localStorage.getItem=()=>'[{"job":1}]';
+assert.deepEqual(plan(win,prefs),{detected:true,recovering:true,isolated:false});
+win.localStorage.getItem=()=>{throw Error('no storage')};
+assert.equal(plan(win,prefs).recovering,true);
+console.log('PASS isolation selection, opt-out, absent extension and pending recovery');

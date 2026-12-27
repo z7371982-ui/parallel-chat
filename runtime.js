@@ -1,4 +1,4 @@
-/* Parallel Tavern 0.7.11 — Tavern Helper global script.
+/* Parallel Tavern 0.7.13 — Tavern Helper global script.
  * No external dependencies, new API keys, custom generation or chat-file writes.
  * Each mounted same-origin document keeps its own native SillyTavern pipeline.
  */
@@ -45,7 +45,7 @@
         console.error('[Parallel Tavern startup]', error);
         let target = host;
         try { target ||= window.parent; } catch { target = window; }
-        const message = `并行对话 v0.7.11 启动失败：${String(error?.message || error).slice(0, 350)}`;
+        const message = `并行对话 v0.7.13 启动失败：${String(error?.message || error).slice(0, 350)}`;
         try {
             const d = target.document;
             d.getElementById('pt-startup-error')?.remove();
@@ -116,7 +116,7 @@
     function install(host) {
     const doc = host.document;
     let launcherVisible = host.__PT_EXTENSION_CONFIG__?.showLauncher !== false;
-    const VERSION = '0.7.11';
+    const VERSION = '0.7.13';
     const iosBrowser = /iPhone|iPad|iPod/.test(host.navigator.userAgent) || (host.navigator.platform === 'MacIntel' && host.navigator.maxTouchPoints > 1);
     let previousPageStage = null;
     let currentPageStage = null;
@@ -171,7 +171,9 @@
         for (const tone of sounding) { try { tone.stop(); } catch {} }
         if (audioContext) void audioContext.close().catch(() => {});
     });
-    let enabled = false;
+    const bookIsolation = host.__PT_SETTINGS_BRIDGE__?.plan?.isolated === true;
+    let enabled = bookIsolation && host.__PT_EXTENSION_CONFIG__?.parallelEnabled === true && !host.SillyTavern.getContext().groupId;
+    let requestedSession = null;
     let activeId = 'main';
     let disposed = false;
     let panelOpen = false;
@@ -618,6 +620,19 @@
         const time = Number.isFinite(number) ? number : Date.parse(value);
         return Number.isFinite(time) && time > 0 ? time : 0;
     }
+    const chatFile = name => String(name || '').replace(/\.jsonl$/i, '') || null;
+    function independentBook(session) {
+        const w = session.win;
+        if (!w || typeof w.bbs_generateInterceptor !== 'function') return false;
+        const local = ctx(w);
+        return ![...sessions.values()].some(other => {
+            if (other === session || !other.ready || !other.win || other.released) return false;
+            const remote = ctx(other.win);
+            return w.bbs_generateInterceptor === other.win.bbs_generateInterceptor
+                || (w.STBaiBaiBook && w.STBaiBaiBook === other.win.STBaiBaiBook)
+                || local.eventSource === remote.eventSource || (local.chat && local.chat === remote.chat);
+        });
+    }
     function identity(session) {
         if (!session.ready) return;
         try {
@@ -628,7 +643,7 @@
                 recentChatTimes.set(session.avatar, Math.max(time, recentChatTimes.get(session.avatar) || 0));
             }
             session.title = c.characters[c.characterId]?.name || (c.groupId ? '群聊（原生模式）' : '主页面');
-            session.chatId = c.chatId || c.getCurrentChatId?.() || null;
+            session.chatId = chatFile(c.chatId || c.getCurrentChatId?.());
         } catch { /* document may still be loading */ }
     }
     // 同一角色同一份聊天开在另一个会话里（含主页面）时返回那个会话。
@@ -726,6 +741,7 @@
     function setActive(id) {
         lastAction = { action: 'view-session', session: id, time: new Date().toISOString() };
         if (!sessions.has(id)) return;
+        if (bookIsolation) requestedSession = id;
         if (!sessions.get(id).ready && !sessions.get(id).needsConfirmation) {
             panelOpen = true; pickerOpen = false; render();
             notify(sessions.get(id).error || '这个角色还在加载，请稍等。');
@@ -869,13 +885,16 @@
             welcome.append(button('开启角色并行', () => {
                 if (!appReady) return notify('酒馆还在初始化，请稍后再试。');
                 if (ctx(host).groupId) return notify('这一版支持单角色聊天，请先打开一个角色。');
-                enabled = true; render(); notify('已开启。可点击角色列表切换，也可用“打开对话”。');
+                enabled = true;
+                rememberBookParallel(true);
+                render(); notify('已开启。可点击角色列表切换，也可用“打开对话”。');
             })); panel.append(welcome);
             return;
         }
         const overview = element('div', 'pt-overview');
         overview.append(element('span', 'pt-live-count', `${[...sessions.values()].filter(isGenerating).length} 正在回复`), element('span', 'pt-ready-count', `${[...sessions.values()].filter(s => s.unreadCompletion).length} 待查看`));
         panel.append(overview);
+        if (bookIsolation) panel.append(element('small', 'pt-muted', '柏宝书逐聊天隔离 · 切换后原聊天继续总结'));
         const section = element('div', 'pt-section-label', '对话'); section.append(element('span', '', `${sessions.size} / ${MAX_SESSIONS}`)); panel.append(section);
         const list = element('div', 'pt-session-list'); panel.append(list);
         for (const session of sessions.values()) {
@@ -1146,12 +1165,16 @@
                 void openCharacter(session.avatar, chat);
                 return;
             }
-            const target = e.target?.closest?.('.character_select[data-chid]');
+            const target = e.target?.closest?.('.character_select[data-chid], .character_select[chid]');
             if (target) {
-                const char = ctx(w).characters[Number(target.dataset.chid)];
+                if (e.target.closest('.bulk_select_checkbox, .group_overlay_mode_select')) return;
+                const char = ctx(w).characters[Number(target.dataset.chid ?? target.getAttribute('chid'))];
                 if (!char?.avatar) return;
                 identity(session);
-                if (char.avatar === session.avatar) return;
+                if (char.avatar === session.avatar) {
+                    if (bookIsolation && session.chatId) { e.preventDefault(); e.stopImmediatePropagation(); setActive(session.id); }
+                    return;
+                }
                 e.preventDefault(); e.stopImmediatePropagation();
                 void openCharacter(char.avatar);
             } else if (e.target?.closest?.('.group_select')) {
@@ -1213,11 +1236,16 @@
         if (activeId === session.id) setActive('main');
         render();
     }
+    function rememberBookParallel(value) {
+        if (!bookIsolation) return;
+        host.__PT_EXTENSION_CONFIG__.parallelEnabled = value;
+        host.__PT_SETTINGS_BRIDGE__.persist();
+    }
     function endParallel() {
         if ([...sessions.values()].some(isBusy)) return notify('还有角色在生成或保存。请等待完成，或先分别停止。');
         for (const s of [...sessions.values()]) if (s.id !== 'main') closeSession(s);
         if (sessions.size > 1) return;
-        enabled = false; setActive('main'); panelOpen = true; render();
+        enabled = false; rememberBookParallel(false); setActive('main'); panelOpen = true; render();
     }
 
     async function loadHTML() {
@@ -1502,7 +1530,7 @@
         if (!enabled || disposed) return;
         const character = ctx(host).characters.find(c => c?.avatar === avatar);
         if (!character) return notify('主页面没有找到这个角色，请先刷新角色列表。');
-        const targetChat = chatName ?? null;
+        const targetChat = chatFile(chatName);
         for (const s of sessions.values()) {
             identity(s);
             if ((s.avatar || s.targetAvatar) === avatar && (!targetChat || (s.chatId || s.targetChat || null) === targetChat)) { setActive(s.id); return; }
@@ -1514,6 +1542,7 @@
         // 允许连续添加：新卡先占位，等前一个副窗口启动完再开始启动（避免同时启动导致内存峰值和弹窗冲突）。
         const queued = [...sessions.values()].some(s => s.id !== 'main' && !s.ready && !s.error);
         const id = `session-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+        if (bookIsolation) requestedSession = id;
         const s = { id, win: null, frame: null, ready: false, busy: false, status: '正在载入…', title: character.name, avatar: null, targetAvatar: avatar, targetChat, cleanups: [] };
         // Reserve before awaiting, so fast double clicks cannot create duplicates.
         sessions.set(id, s); panelOpen = true; pickerOpen = false; render();
@@ -1571,7 +1600,7 @@
             parsed.querySelectorAll('base').forEach(n => n.remove());
             const base = parsed.createElement('base'); base.href = host.location.href;
             const bootstrap = parsed.createElement('script');
-            bootstrap.textContent = `(${childPrelude.toString()})(${JSON.stringify(id)},${JSON.stringify(avatar)},${JSON.stringify(host.location.href)},${s.existingHistory},${host.__PT_EXTENSION_CONFIG__?.isolateChildParent !== false});`.replace(/<\/script/gi, '<\\/script');
+            bootstrap.textContent = `(${childPrelude.toString()})(${JSON.stringify(id)},${JSON.stringify(avatar)},${JSON.stringify(host.location.href)},${s.existingHistory},${bookIsolation || host.__PT_EXTENSION_CONFIG__?.isolateChildParent !== false});`.replace(/<\/script/gi, '<\\/script');
             parsed.head.prepend(bootstrap); parsed.head.prepend(base);
             const frame = element('iframe', 'pt-frame pt-hidden'); frame.title = `并行角色：${character.name}`;
             frame.name = `pt-${id}`; frame.id = `pt-frame-${id}`;
@@ -1708,6 +1737,7 @@
                     if (!sessions.has(id) || disposed || s.ready) return;
                     try {
                         const latest = ctx(w);
+                        if (bookIsolation && !independentBook(s)) throw new Error('此页面未载入独立的柏宝书，原聊天仍在运行。请检查柏宝书是否允许在副窗口加载。');
                         if (typeof latest.selectCharacterById !== 'function') throw new Error('当前版本缺少 selectCharacterById 接口');
                         const index = latest.characters.findIndex(c => c?.avatar === s.targetAvatar);
                         if (index < 0) throw new Error('子会话未找到目标角色');
@@ -1719,13 +1749,13 @@
                         const loaded = ctx(w);
                         if (loaded.characters[loaded.characterId]?.avatar !== s.targetAvatar) throw new Error('目标角色未成功打开，已保留原会话');
                         if (s.targetChat) {
-                            const current = loaded.chatId || loaded.getCurrentChatId?.();
+                            const current = chatFile(loaded.chatId || loaded.getCurrentChatId?.());
                             if (current !== s.targetChat) {
                                 if (typeof loaded.openCharacterChat !== 'function') throw new Error('宿主缺少打开指定聊天记录的接口');
                                 await loaded.openCharacterChat(s.targetChat);
                             }
                             const verified = ctx(w);
-                            if ((verified.chatId || verified.getCurrentChatId?.()) !== s.targetChat) throw new Error('目标聊天记录未成功打开，请重试');
+                            if (chatFile(verified.chatId || verified.getCurrentChatId?.()) !== s.targetChat) throw new Error('目标聊天记录未成功打开，请重试');
                         }
                         if (!sessions.has(id) || disposed) return;
                         if (s.existingHistory) {
@@ -1746,9 +1776,8 @@
                         await s.profile?.ready;
                         if (!sessions.has(id) || disposed) return;
                         identity(s);
-                        // 只有宿主弹出正则/脚本确认时才切过去（见 revealStartupPopup）；
-                        // 否则新卡在后台就绪，留在当前对话，点卡片再切换。
-                        if (activeId === id) setActive(id);
+                        // 隔离模式打开新聊天后自动切入；加载期间另选了聊天就不抢回焦点。
+                        if (activeId === id || (bookIsolation && requestedSession === id)) setActive(id);
                         else { queueRender(); notify(`卡${[...sessions.keys()].indexOf(id) + 1}「${s.title}」已就绪，点卡片即可切换。`); }
                         recordPageStage('副窗口就绪');
                     } catch (error) { if (disposed || sessions.get(id) !== s) return; s.phase = '目标聊天读取失败'; failSession(s, shortError(error)); }
@@ -1804,7 +1833,7 @@
             platformABI: host.__TAURITAVERN__?.abiVersion ?? null,
             startupTiming: { ...startupTiming },
             iosFixedLayer: iosBrowser, previousPageStage,
-            launcherVisible, enabled, appReady, activeSession: activeId, lastAction,
+            launcherVisible, enabled, appReady, activeSession: activeId, lastAction, bookIsolation,
             sessions: [...sessions.values()].map(s => ({ id: s.id, ready: s.ready, busy: isBusy(s), generating: isGenerating(s), saving: isSaving(s), generationEventActive: !!s.busy, nativeGenerating: s.win?.__PT_CORE__?.is_send_press === true, status: s.status, error: s.error || null, hasCore: !!s.win?.__PT_CORE__, needsConfirmation: !!s.needsConfirmation, attached: !!s.attached, appInitializedReceived: !!s.appInitializedReceived, appReadyReceived: !!s.appReadyReceived, phase: s.phase || null, lastErrorPhase: s.lastErrorPhase || null, blockedBootWrites: s.blockedBootWrites || 0,sourceInput: s.sourceInput || null, issues: s.issues || [], child: childState(s) })),
             // Deliberately exclude prompts, messages, names, URLs and credentials.
             userAgent: host.navigator.userAgent,
